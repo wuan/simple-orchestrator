@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import { DEFAULT_LIMITS, type EnvironmentSpec } from '../../config/types.js';
-import type { TurnContext, TurnSkill } from '../../domain/types.js';
+import type { NormalizedEvent, TurnContext, TurnSkill } from '../../domain/types.js';
 import type { HardwareManifest } from '../hardware.js';
 import type { TurnRequest } from '../types.js';
 import type { OpenCodeClient, OpenCodeSkillRequest, OpenCodeSkillResult } from './client.js';
@@ -18,7 +18,20 @@ class ScriptedClient implements OpenCodeClient {
 
 const REPO = { owner: 'acme', name: 'widget' };
 
-function context(skill: TurnSkill, pendingBaseIntegration?: boolean): TurnContext {
+const FOLLOW_UP_FEEDBACK: NormalizedEvent = {
+  kind: 'changes_requested',
+  origin: 'review',
+  id: 'review-2',
+  at: '2026-02-02T00:00:00.000Z',
+  actor: { login: 'alice', isBot: false },
+  body: 'the measurement hardware is available now',
+};
+
+function context(
+  skill: TurnSkill,
+  pendingBaseIntegration?: boolean,
+  followUp?: boolean,
+): TurnContext {
   return {
     skill,
     repo: REPO,
@@ -28,7 +41,8 @@ function context(skill: TurnSkill, pendingBaseIntegration?: boolean): TurnContex
     baseBranch: 'main',
     changeName: 'add-x',
     transcript: [],
-    pendingFeedback: [],
+    pendingFeedback: followUp === true ? [FOLLOW_UP_FEEDBACK] : [],
+    ...(followUp === undefined ? {} : { followUp }),
     ...(pendingBaseIntegration === undefined ? {} : { pendingBaseIntegration }),
   };
 }
@@ -88,6 +102,30 @@ describe('buildSkillPrompt', () => {
 
   it('instructs the apply skill to archive', () => {
     expect(buildSkillPrompt(context('apply'))).toContain('openspec archive');
+  });
+
+  it('distinguishes a follow-up apply from the initial implementation', () => {
+    const prompt = buildSkillPrompt(context('apply', false, true));
+    expect(prompt).toContain('Address the reviewer feedback above');
+    expect(prompt).toContain(
+      '- changes_requested by alice: the measurement hardware is available now',
+    );
+    expect(prompt).toContain('only when an active OpenSpec change still remains');
+    expect(prompt).toContain('do not archive it again');
+    expect(prompt).not.toContain('Implement the change tasks, then run `openspec archive`');
+  });
+
+  it('tells a follow-up apply not to archive an already-archived change again', () => {
+    const prompt = buildSkillPrompt(context('apply', false, true));
+    expect(prompt).toContain(
+      'If the change has already been archived, do not archive it again; commit the requested changes without archiving.',
+    );
+  });
+
+  it('does not add apply follow-up guidance to the propose prompt', () => {
+    const prompt = buildSkillPrompt(context('propose'));
+    expect(prompt).not.toContain('openspec archive');
+    expect(prompt).not.toContain('already been archived');
   });
 
   it('tells the turn to resolve a pending base merge only when flagged', () => {

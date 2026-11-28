@@ -737,6 +737,139 @@ describe('WorkflowEngine stalled apply turns', () => {
   });
 });
 
+describe('WorkflowEngine implementation follow-up', () => {
+  async function implemented(): Promise<{ h: Harness; number: number }> {
+    const h = harness({ ready: true });
+    const issue = await seedIssue(h.provider);
+    h.runtime.enqueue(proposeResult());
+    const started = await h.engine.start(issue);
+    const number = started.pullRequest?.ref.number ?? -1;
+
+    h.provider.seedReview(number, { state: 'approved', body: 'lgtm' });
+    h.runtime.enqueue(applyResult());
+    await h.engine.drive((await h.provider.getPullRequest({ repo: h.provider.repo, number }))!);
+    return { h, number };
+  }
+
+  async function current(h: Harness, number: number): Promise<ProviderPullRequest> {
+    return (await h.provider.getPullRequest({ repo: h.provider.repo, number }))!;
+  }
+
+  it('runs a follow-up apply for review feedback and keeps IMPLEMENTING', async () => {
+    const { h, number } = await implemented();
+    const pushesBefore = h.provider.pushes.length;
+    h.provider.seedReview(number, { state: 'changes_requested', body: 'finish the measurement' });
+    h.runtime.enqueue(applyResult({ commits: ['c3'], summary: 'addressed the feedback' }));
+
+    const action = await h.engine.drive(await current(h, number));
+
+    expect(action.kind).toBe('apply');
+    const request = h.runtime.requests.find((entry) => entry.context.followUp === true);
+    expect(request?.context.pendingFeedback[0]?.kind).toBe('changes_requested');
+    expect(await labelsOf(h.provider, number)).toContain(DEFAULT_LABELS.implementing);
+    expect(await labelsOf(h.provider, number)).not.toContain(DEFAULT_LABELS.failed);
+    expect(h.provider.pushes).toHaveLength(pushesBefore + 1);
+    expect((await current(h, number)).draft).toBe(false);
+  });
+
+  it('runs no turn for an approval in IMPLEMENTING', async () => {
+    const { h, number } = await implemented();
+    const turnsBefore = h.runtime.requests.length;
+    h.provider.seedReview(number, { state: 'approved', body: 'approved again' });
+
+    const action = await h.engine.drive(await current(h, number));
+
+    expect(action.kind).toBe('idle');
+    expect(h.runtime.requests).toHaveLength(turnsBefore);
+    expect(await labelsOf(h.provider, number)).toContain(DEFAULT_LABELS.implementing);
+  });
+
+  it('does not fail a follow-up apply turn that commits nothing', async () => {
+    const { h, number } = await implemented();
+    const pushesBefore = h.provider.pushes.length;
+    h.provider.seedReview(number, { state: 'changes_requested', body: 'nothing to change' });
+    h.sandbox.headResults = ['same', 'same'];
+    h.runtime.enqueue(
+      applyResult({
+        commits: [],
+        summary: 'the requested behaviour is already implemented',
+        questions: ['Should the sensor stay connected?'],
+      }),
+    );
+
+    const action = await h.engine.drive(await current(h, number));
+
+    expect(action.kind).toBe('apply');
+    expect(await labelsOf(h.provider, number)).toContain(DEFAULT_LABELS.implementing);
+    expect(await labelsOf(h.provider, number)).not.toContain(DEFAULT_LABELS.failed);
+    expect(h.provider.pushes).toHaveLength(pushesBefore);
+    expect((await current(h, number)).draft).toBe(false);
+    const comment = h.provider.commentLog.at(-1)?.body ?? '';
+    expect(comment).toContain('the requested behaviour is already implemented');
+    expect(comment).toContain('Should the sensor stay connected?');
+    expect(h.provider.commentLog.some((entry) => entry.body.includes('produced no change'))).toBe(
+      false,
+    );
+  });
+
+  it('runs another apply turn for a review submitted during a follow-up turn', async () => {
+    let number = -1;
+    const providerRef: { provider?: FakeProvider } = {};
+    const runtime = new FakeRuntime((request: TurnRequest) => {
+      if (request.context.skill === 'propose') return proposeResult();
+      if (request.context.followUp === true) {
+        providerRef.provider?.seedReview(number, {
+          state: 'changes_requested',
+          body: 'one more thing while you were working',
+        });
+      }
+      return applyResult({ commits: ['c3'], summary: 'addressed the feedback' });
+    });
+    const h = harness({ ready: true, runtime });
+    providerRef.provider = h.provider;
+    const issue = await seedIssue(h.provider);
+    const started = await h.engine.start(issue);
+    number = started.pullRequest?.ref.number ?? -1;
+
+    h.provider.seedReview(number, { state: 'approved', body: 'lgtm' });
+    await h.engine.drive(await current(h, number));
+    h.provider.seedReview(number, { state: 'changes_requested', body: 'finish the measurement' });
+
+    expect((await h.engine.drive(await current(h, number))).kind).toBe('apply');
+    const applyBefore = runtime.requests.filter(
+      (request) => request.context.skill === 'apply',
+    ).length;
+    expect((await h.engine.drive(await current(h, number))).kind).toBe('apply');
+    expect(runtime.requests.filter((request) => request.context.skill === 'apply')).toHaveLength(
+      applyBefore + 1,
+    );
+  });
+
+  it('fails the workflow when a follow-up apply turn fails', async () => {
+    const h = harness({
+      ready: true,
+      runtime: new FakeRuntime((request: TurnRequest) => {
+        if (request.context.skill === 'propose') return proposeResult();
+        if (request.context.followUp === true) throw new Error('turn exploded');
+        return applyResult();
+      }),
+    });
+    const issue = await seedIssue(h.provider);
+    const started = await h.engine.start(issue);
+    const number = started.pullRequest?.ref.number ?? -1;
+
+    h.provider.seedReview(number, { state: 'approved', body: 'lgtm' });
+    await h.engine.drive(await current(h, number));
+    h.provider.seedReview(number, { state: 'changes_requested', body: 'finish the measurement' });
+
+    await h.engine.drive(await current(h, number));
+
+    expect(await labelsOf(h.provider, number)).toContain(DEFAULT_LABELS.failed);
+    expect(await labelsOf(h.provider, number)).not.toContain(DEFAULT_LABELS.implementing);
+    expect(h.provider.commentLog.some((entry) => entry.body.includes('turn exploded'))).toBe(true);
+  });
+});
+
 describe('WorkflowEngine.recover', () => {
   async function failedPullRequest(h: Harness): Promise<ProviderPullRequest> {
     await seedIssue(h.provider, 1);

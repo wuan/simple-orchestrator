@@ -179,6 +179,11 @@ export interface TurnContext {
   /** Triggering events the turn should address. */
   pendingFeedback: NormalizedEvent[];
   /**
+   * True when this apply turn answers review feedback on an implementation that
+   * has already passed the approval gate.
+   */
+  followUp?: boolean;
+  /**
    * True when the workspace carries an unresolved integration of the base
    * branch that the turn must resolve and commit before it finishes.
    */

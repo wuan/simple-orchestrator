@@ -66,13 +66,12 @@ SHALL NOT count toward the revise limit.
 
 ### Requirement: Apply implements and archives
 
-The apply turn SHALL implement the work the change and the reviewer feedback call
+The apply turn SHALL implement the work the change and reviewer feedback call
 for. An initial apply turn SHALL implement the change's tasks and fold
-`openspec archive` into the final commit when the change can be completed. A
-follow-up apply turn SHALL address the newest reviewer feedback and SHALL archive
-only when an active OpenSpec change still remains, so an already-archived change
-is not archived again. Merge SHALL land code, updated specs, and the archived
-change together when the change was archived.
+`openspec archive` into the final commit. A follow-up apply turn SHALL address
+the newest feedback and archive only if an active change remains, never
+archiving an archived change again. Merge SHALL land code, updated specs, and
+the archived change together when archived.
 
 #### Scenario: Apply completes
 
@@ -100,14 +99,12 @@ change together when the change was archived.
 
 ### Requirement: Ready-for-review after implementation
 
-After an apply turn finishes successfully and its commits, when any, are
-published, the orchestrator SHALL mark the workflow's pull request ready for
-review so a human can review and merge the implementation. An initial apply turn
-SHALL have implemented the change's tasks and archived the change. A follow-up
-apply turn SHALL have addressed the reviewer's feedback; when it commits nothing,
-it SHALL leave the pull request ready for review and the workflow IMPLEMENTING.
-The orchestrator SHALL fail the workflow when the pull request cannot be released
-from draft.
+After an apply turn succeeds and its commits, when any, are published, the
+orchestrator SHALL mark the pull request ready for review. An initial apply turn
+SHALL have implemented the tasks and archived the change. A follow-up SHALL have
+addressed the feedback; one that commits nothing SHALL still leave the pull
+request ready and the workflow IMPLEMENTING. The orchestrator SHALL fail the
+workflow when the pull request cannot be released from draft.
 
 #### Scenario: Implementation is applied
 
@@ -142,14 +139,12 @@ from draft.
 
 ### Requirement: An apply turn that produces no change fails
 
-When an initial apply turn completes without committing anything to the workflow
-branch, the orchestrator SHALL treat the turn as failed, mark the workflow
-failed, and report it, rather than marking the pull request ready for review and
-recording the implementing phase, where no review drives the workflow again. A
-review-driven follow-up apply turn that commits nothing SHALL NOT fail for that
-reason: it SHALL post the turn's summary and questions, keep the workflow
-IMPLEMENTING, and leave the pull request ready for review, because a later review
-can still drive another turn and the human can merge.
+When an initial apply turn commits nothing to the workflow branch, the
+orchestrator SHALL fail the workflow and report it rather than mark the pull
+request ready. A review-driven follow-up apply turn that commits nothing SHALL
+NOT fail: it SHALL post the turn's summary and questions, keep the workflow
+IMPLEMENTING, and leave the pull request ready, because a later review can still
+drive another turn and the human can merge.
 
 #### Scenario: Apply turn commits nothing
 

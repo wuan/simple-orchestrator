@@ -95,6 +95,79 @@ describe('decide', () => {
     expect(action.kind).toBe('idle');
   });
 
+  it('runs a follow-up apply for fresh reviewer feedback while implementing', () => {
+    const action = decide(input({ phase: 'implementing', latestHumanReview: CHANGE_REQUEST }));
+    expect(action.kind).toBe('apply');
+    if (action.kind === 'apply') expect(action.followUp).toBe(true);
+  });
+
+  it('runs a follow-up apply for a submitted review comment while implementing', () => {
+    const comment = reviewEvent({
+      id: 'r3',
+      at: '2026-02-03T00:00:00.000Z',
+      actor: HUMAN,
+      state: 'commented',
+      body: 'please finish the measurement',
+    });
+    const action = decide(input({ phase: 'implementing', latestHumanReview: comment }));
+    expect(action.kind).toBe('apply');
+    if (action.kind === 'apply') expect(action.followUp).toBe(true);
+  });
+
+  it('is idle in IMPLEMENTING for feedback it has already answered', () => {
+    const action = decide(
+      input({
+        phase: 'implementing',
+        latestHumanReview: CHANGE_REQUEST,
+        lastTurnAt: '2026-02-03T00:00:00.000Z',
+      }),
+    );
+    expect(action.kind).toBe('idle');
+  });
+
+  it('runs a follow-up apply past the revise limit', () => {
+    const action = decide(
+      input({
+        phase: 'implementing',
+        latestHumanReview: CHANGE_REQUEST,
+        reviseRounds: 3,
+        maxReviseRounds: 3,
+      }),
+    );
+    expect(action.kind).toBe('apply');
+    if (action.kind === 'apply') expect(action.followUp).toBe(true);
+  });
+
+  it('finishes a merge and cancels a closure before a follow-up review', () => {
+    expect(
+      decide(
+        input({
+          phase: 'implementing',
+          pullRequestState: 'merged',
+          latestHumanReview: CHANGE_REQUEST,
+        }),
+      ).kind,
+    ).toBe('finish');
+    expect(
+      decide(
+        input({
+          phase: 'implementing',
+          pullRequestState: 'closed',
+          latestHumanReview: CHANGE_REQUEST,
+        }),
+      ).kind,
+    ).toBe('cancel');
+    expect(
+      decide(
+        input({
+          phase: 'implementing',
+          triggerLabelPresent: false,
+          latestHumanReview: CHANGE_REQUEST,
+        }),
+      ).kind,
+    ).toBe('cancel');
+  });
+
   it('drives readiness when approval arrives before the change is ready', () => {
     const action = decide(input({ phase: 'proposing', latestHumanReview: APPROVAL }));
     expect(action.kind).toBe('revise');

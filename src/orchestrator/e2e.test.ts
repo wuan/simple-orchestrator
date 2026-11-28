@@ -118,6 +118,53 @@ describe('end-to-end workflow', () => {
     expect(await labelsOf(provider, 100)).toContain(DEFAULT_LABELS.done);
   });
 
+  it('runs a follow-up apply turn for review feedback after implementation', async () => {
+    const provider = new FakeProvider();
+    const runtime = new FakeRuntime();
+    const openspec = new FakeOpenspecCli();
+    openspec.markReady('add-x');
+    const poller = makePoller(provider, runtime, openspec);
+    provider.seedIssue({ number: 1, labels: ['openspec'] });
+
+    // 1. Propose a ready change and approve it.
+    runtime.enqueue(proposeResult('proposed the change'));
+    await poller.pollOnce();
+    expect(await labelsOf(provider, 100)).toContain(DEFAULT_LABELS.ready);
+    provider.seedReview(100, { state: 'approved', body: 'lgtm' });
+    runtime.enqueue(applyResult());
+    await poller.pollOnce();
+    expect(await labelsOf(provider, 100)).toContain(DEFAULT_LABELS.implementing);
+
+    const initialApply = runtime.requests.find((request) => request.context.skill === 'apply');
+    expect(initialApply?.context.followUp).toBe(false);
+
+    // 2. Request changes after implementation; the next poll runs a follow-up
+    // apply turn against the review without a second approval.
+    const followUpReview = provider.seedReview(100, {
+      state: 'changes_requested',
+      body: 'the measurement hardware is available now; finish the measurement',
+    });
+    runtime.enqueue(applyResult());
+    await poller.pollOnce();
+
+    expect(await labelsOf(provider, 100)).toContain(DEFAULT_LABELS.implementing);
+    expect(await labelsOf(provider, 100)).not.toContain(DEFAULT_LABELS.ready);
+    expect(await labelsOf(provider, 100)).not.toContain(DEFAULT_LABELS.proposing);
+    expect(await labelsOf(provider, 100)).not.toContain(DEFAULT_LABELS.failed);
+
+    const followUpApply = runtime.requests.find((request) => request.context.followUp === true);
+    expect(followUpApply?.context.skill).toBe('apply');
+    expect(followUpApply?.context.pendingFeedback[0]?.kind).toBe('changes_requested');
+    expect(followUpApply?.context.pendingFeedback[0]?.body).toContain('measurement hardware');
+    expect(runtime.requests.filter((request) => request.context.skill === 'apply')).toHaveLength(2);
+    expect(provider.commentLog.at(-1)?.body).toContain(`openspec-answered: ${followUpReview.at}`);
+
+    // 3. Merge completes the workflow from IMPLEMENTING.
+    provider.setPullRequestState(100, 'merged');
+    await poller.pollOnce();
+    expect(await labelsOf(provider, 100)).toContain(DEFAULT_LABELS.done);
+  });
+
   it('does not start a second workflow when a merged pull request has not closed the issue', async () => {
     const provider = new FakeProvider();
     const runtime = new FakeRuntime();
