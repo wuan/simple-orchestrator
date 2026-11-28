@@ -86,8 +86,9 @@ function describeError(error: unknown): string {
  * A turn that had to commit something finished without committing anything, so
  * it did no work. It is a failed turn rather than an idle one: leaving a
  * propose turn without a review trigger in `proposing` waits for a review that
- * nothing prompts for, and leaving an apply turn in `implementing` waits for a
- * merge that would ship no implementation.
+ * nothing prompts for, and leaving an initial apply turn in `implementing` waits
+ * for a merge that would ship no implementation. A review-driven follow-up
+ * apply turn does not use this error: it may legitimately commit nothing.
  */
 export class NoProgressError extends Error {
   /** The failed turn's own summary, if it reported one. */
@@ -402,10 +403,19 @@ export class WorkflowEngine {
         await this.runTurn('propose', pullRequest, reviews, comments, action.trigger);
         return;
       case 'apply':
-        // The claim: mark implementing BEFORE running the turn, so a later push
-        // that dismisses the approval cannot re-trigger apply.
-        await this.setPhase(pullRequest, 'implementing');
-        await this.runTurn('apply', pullRequest, reviews, comments, action.trigger);
+        // The claim: mark implementing BEFORE an initial apply runs, so a later
+        // push that dismisses the approval cannot re-trigger apply. A follow-up
+        // already carries the implementing phase.
+        if (!action.followUp) await this.setPhase(pullRequest, 'implementing');
+        await this.runTurn(
+          'apply',
+          pullRequest,
+          reviews,
+          comments,
+          action.trigger,
+          undefined,
+          action.followUp,
+        );
         return;
       case 'finish':
         await this.setPhase(pullRequest, 'done');
@@ -431,6 +441,7 @@ export class WorkflowEngine {
     comments: ProviderComment[],
     trigger: NormalizedEvent | null,
     pendingBaseIntegration: boolean,
+    followUp: boolean,
   ): TurnContext {
     const number =
       pullRequest.linkedIssue?.number ?? issueNumberFromBranch(pullRequest.branch) ?? 0;
@@ -443,6 +454,7 @@ export class WorkflowEngine {
       baseBranch: pullRequest.baseBranch === '' ? this.baseBranch : pullRequest.baseBranch,
       transcript: buildTranscript(reviews, comments),
       pendingFeedback: trigger === null ? [] : [trigger],
+      followUp,
       pendingBaseIntegration,
     };
   }
@@ -454,6 +466,7 @@ export class WorkflowEngine {
     comments: ProviderComment[],
     trigger: NormalizedEvent | null,
     existingHandle?: SandboxHandle,
+    followUp = false,
   ): Promise<void> {
     const turn = `PR #${pullRequest.ref.number} ${skill} turn`;
     this.logger(
@@ -483,6 +496,7 @@ export class WorkflowEngine {
         comments,
         trigger,
         pendingBaseIntegration,
+        followUp,
       );
       const result = await this.withRetry(turn, () => {
         attempts += 1;
@@ -499,14 +513,28 @@ export class WorkflowEngine {
       // orchestrator measured, so the comment is complete for every runtime.
       const usage = withMeasuredUsage(mergeUsage(reported, result.usage), startedAt, attempts);
       // A propose turn that runs without a triggering review (the initial turn
-      // or a recovery) must produce the change, and an apply turn must
-      // implement and archive it. Either one that commits nothing would leave
-      // the workflow parked where no review drives it again, so both fail. A
-      // review-driven revise turn may legitimately commit nothing.
+      // or a recovery) and an initial apply turn must produce their work: one
+      // that commits nothing would leave the workflow parked where no review
+      // drives it again, so both fail. A review-driven revise turn and a
+      // review-driven follow-up apply turn may legitimately commit nothing.
       const madeProgress = (await handle.head()) !== beforeTip;
-      if (!madeProgress && (skill === 'apply' || trigger === null)) {
+      const initialApply = skill === 'apply' && !followUp;
+      const stalledPropose = skill === 'propose' && trigger === null;
+      if (!madeProgress && (initialApply || stalledPropose)) {
         this.logger(`${turn}: the workflow branch tip is unchanged; treating the turn as failed`);
         throw new NoProgressError(skill, result.summary, result.questions);
+      }
+      if (!madeProgress && skill === 'apply') {
+        // A follow-up that answers the feedback without changing the branch is
+        // a legitimate outcome: report it, leave the pull request ready for
+        // review, and keep IMPLEMENTING so a later review can drive another
+        // turn. Publishing is skipped because there is nothing new to publish.
+        if (!(await handle.baseIntegrated())) throw new BaseIntegrationError(this.baseBranch);
+        await this.postTurn(pullRequest, result, usage, reviews);
+        await this.provider.markPullRequestReady(pullRequest.ref);
+        await this.setPhase(pullRequest, 'implementing');
+        this.logger(`${turn} succeeded with no commits`);
+        return;
       }
       // A turn's commits live only in the throwaway worktree, so publish the
       // workflow branch before anything else observes the turn. Least-privilege

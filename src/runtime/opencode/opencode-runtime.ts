@@ -11,12 +11,20 @@ import {
 import type { AgentRuntime, TurnRequest } from '../types.js';
 import type { OpenCodeClient } from './client.js';
 
-const SKILL_INSTRUCTIONS: Record<TurnContext['skill'], string> = {
-  propose:
-    'Create or revise the OpenSpec change so it is ready for development. Answer the reviewer feedback above, ask any questions you still have, and keep the change artifacts coherent.',
-  apply:
-    'Implement the change tasks, then run `openspec archive` and include the archived change, the updated code, and the updated specs in your commit.',
-};
+const PROPOSE_INSTRUCTION =
+  'Create or revise the OpenSpec change so it is ready for development. Answer the reviewer feedback above, ask any questions you still have, and keep the change artifacts coherent.';
+
+const INITIAL_APPLY_INSTRUCTION =
+  'Implement the change tasks, then run `openspec archive` and include the archived change, the updated code, and the updated specs in your commit.';
+
+const FOLLOW_UP_APPLY_INSTRUCTION =
+  'Address the reviewer feedback above. Run `openspec archive` only when an active OpenSpec change still remains, after implementing its remaining tasks in your final commit. If the change has already been archived, do not archive it again; commit the requested changes without archiving.';
+
+/** The skill instruction for a turn, including whether an apply turn is a follow-up. */
+function skillInstruction(context: TurnContext): string {
+  if (context.skill === 'propose') return PROPOSE_INSTRUCTION;
+  return context.followUp === true ? FOLLOW_UP_APPLY_INSTRUCTION : INITIAL_APPLY_INSTRUCTION;
+}
 
 /** One advertised device line, with its configured hint and detected identity. */
 function hardwareDeviceLine(device: HardwareDevice): string {
@@ -49,7 +57,11 @@ export function buildSkillPrompt(context: TurnContext, manifest?: HardwareManife
     context.pendingFeedback.length === 0
       ? '(no new reviewer feedback)'
       : context.pendingFeedback
-          .map((event) => `- ${event.kind} by ${event.actor.login}`)
+          .map((event) => {
+            const body = event.body?.trim().replace(/\s+/g, ' ') ?? '';
+            const detail = body === '' ? '' : `: ${body}`;
+            return `- ${event.kind} by ${event.actor.login}${detail}`;
+          })
           .join('\n');
 
   const constraints = [
@@ -64,7 +76,7 @@ export function buildSkillPrompt(context: TurnContext, manifest?: HardwareManife
 
   return [
     `You are running the OpenSpec \`${context.skill}\` workflow${changeLine} on branch \`${context.branch}\`.`,
-    SKILL_INSTRUCTIONS[context.skill],
+    skillInstruction(context),
     ...(manifest === undefined || manifest.devices.length === 0
       ? []
       : ['', ...hardwareLines(manifest)]),
