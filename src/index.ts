@@ -8,6 +8,7 @@ import {
 } from './config/credentials.js';
 import { loadConfigFile } from './config/loader.js';
 import { createLogger } from './logging.js';
+import { TurnTranscriptStore } from './runtime/transcript.js';
 import { createService, type BuildServiceOptions, type Service } from './service.js';
 import {
   startStatusServer,
@@ -122,6 +123,9 @@ export async function main(argv: string[], deps: MainDeps = {}): Promise<number>
 
   let service: Service;
   try {
+    // One store is shared by every poller and the status listener, so the view
+    // serves the same turn the pollers are driving.
+    const transcript = deps.serviceOptions?.transcript ?? new TurnTranscriptStore();
     service = await createService(config, {
       credentials: new FallbackCredentialResolver([
         new EnvCredentialResolver(deps.env ?? process.env),
@@ -129,6 +133,7 @@ export async function main(argv: string[], deps: MainDeps = {}): Promise<number>
       ]),
       loggerFactory: verbose ? (credentials) => createLogger(err, credentials.values()) : undefined,
       ...deps.serviceOptions,
+      transcript,
     });
   } catch (error) {
     err(`startup error: ${message(error)}\n`);
@@ -161,6 +166,7 @@ export async function main(argv: string[], deps: MainDeps = {}): Promise<number>
         host: config.status.host,
         port: config.status.port,
         secrets: [...service.credentials.values()],
+        transcript: service.transcript,
       });
     } catch (error) {
       err(`startup error: ${message(error)}\n`);

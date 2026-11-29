@@ -328,6 +328,42 @@ describe('ContainerOpenCodeClient', () => {
     expect(seen).toEqual([usage]);
   });
 
+  it('forwards output events before resolving', async () => {
+    const entries = [
+      { type: 'text', text: 'hello' },
+      { type: 'tool', name: 'bash', input: 'ls' },
+      { type: 'tool-result', name: 'bash', ok: true, detail: 'done' },
+      { type: 'status', text: 'step ended' },
+      { type: 'usage', usage: { tokens: 7 } },
+    ];
+    const runner = eventsRunner([
+      { type: 'ready', sdkVersion: '2.0.31' },
+      ...entries.map((entry) => ({ type: 'output', entry })),
+      { type: 'result', result: RESULT },
+    ]);
+    const seen: unknown[] = [];
+
+    await client(runner).runSkill(skillRequest({ onOutput: (entry) => seen.push(entry) }));
+
+    expect(seen).toEqual(entries);
+  });
+
+  it('ignores malformed output events without failing the turn', async () => {
+    const runner = eventsRunner([
+      { type: 'ready', sdkVersion: '2.0.31' },
+      { type: 'output', entry: { type: 'unknown', text: 'x' } },
+      { type: 'output', entry: { type: 'text', text: 5 } },
+      { type: 'output' },
+      { type: 'result', result: RESULT },
+    ]);
+    const seen: unknown[] = [];
+
+    await expect(
+      client(runner).runSkill(skillRequest({ onOutput: (entry) => seen.push(entry) })),
+    ).resolves.toEqual(RESULT);
+    expect(seen).toEqual([]);
+  });
+
   it('rejects when the container exits unsuccessfully', async () => {
     const runner = eventsRunner([{ type: 'ready', sdkVersion: '2.0.31' }], {
       code: 137,

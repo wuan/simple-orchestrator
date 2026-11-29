@@ -1,6 +1,8 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 
 import { redact } from '../logging.js';
+import type { TurnUsage } from '../domain/types.js';
+import type { TurnOutput, TurnTranscript, TurnTranscriptStore } from '../runtime/transcript.js';
 import {
   buildSnapshot,
   type StatusRepositoryOverview,
@@ -24,6 +26,8 @@ export interface StatusServerOptions {
   refreshSeconds?: number;
   /** Secret values to strip from every response. */
   secrets?: Iterable<string>;
+  /** The live transcript store served alongside the overview. */
+  transcript?: TurnTranscriptStore;
   /** Clock used for the snapshot's timestamp, injectable for tests. */
   clock?: () => Date;
 }
@@ -117,8 +121,125 @@ ${rows}
 </section>`;
 }
 
+/** A compact human-readable usage summary for one transcript entry. */
+function formatUsage(usage: Partial<TurnUsage>): string {
+  const parts: string[] = [];
+  if (usage.model !== undefined) parts.push(usage.model);
+  if (usage.input !== undefined) parts.push(`input ${usage.input}`);
+  if (usage.output !== undefined) parts.push(`output ${usage.output}`);
+  if (usage.reasoning !== undefined) parts.push(`reasoning ${usage.reasoning}`);
+  if (usage.cacheRead !== undefined) parts.push(`cache read ${usage.cacheRead}`);
+  if (usage.cacheWrite !== undefined) parts.push(`cache write ${usage.cacheWrite}`);
+  if (usage.tokens !== undefined) parts.push(`tokens ${usage.tokens}`);
+  return parts.length === 0 ? 'reported' : parts.join(', ');
+}
+
+function renderTurnEntry(entry: TurnOutput): string {
+  switch (entry.type) {
+    case 'text':
+      return `<p class="text">${escapeHtml(entry.text)}</p>`;
+    case 'tool':
+      return `<p class="tool">Tool <strong>${escapeHtml(entry.name)}</strong> <code>${escapeHtml(entry.input)}</code></p>`;
+    case 'tool-result': {
+      const outcome = entry.ok ? 'succeeded' : 'failed';
+      const detail = entry.detail === undefined ? '' : `: ${escapeHtml(entry.detail)}`;
+      return `<p class="tool-result">Tool <strong>${escapeHtml(entry.name)}</strong> ${outcome}${detail}</p>`;
+    }
+    case 'status':
+      return `<p class="status">${escapeHtml(entry.text)}</p>`;
+    case 'usage':
+      return `<p class="usage">Usage: ${escapeHtml(formatUsage(entry.usage))}</p>`;
+  }
+}
+
+/** Render the transcript section, escaping every agent-produced value. */
+function renderTurn(turn: TurnTranscript | null): string {
+  if (turn === null) {
+    return `<section id="turn"><h2>Current turn</h2><p>No turn has run.</p></section>`;
+  }
+  const issue = turn.issue === undefined ? '' : ` · issue #${turn.issue}`;
+  const truncated = turn.truncated
+    ? '<p class="truncated">Earlier transcript entries were omitted.</p>'
+    : '';
+  const entries =
+    turn.entries.length === 0
+      ? '<p>No output yet.</p>'
+      : turn.entries.map(renderTurnEntry).join('\n');
+  return `<section id="turn">
+<h2>Current turn</h2>
+<p>${escapeHtml(turn.repositoryKey)} · PR #${turn.pullRequest}${issue} · ${escapeHtml(turn.skill)} · attempt ${turn.attempt} · ${escapeHtml(turn.status)}</p>
+${truncated}
+<div id="turn-entries">
+${entries}
+</div>
+</section>`;
+}
+
+/**
+ * Refresh only the transcript section. The script reads text through
+ * `textContent`, so agent output is never interpreted as markup.
+ */
+const TURN_POLL_SCRIPT = `<script>
+(() => {
+  const section = document.getElementById('turn');
+  if (section === null) return;
+  const line = (tag, text) => {
+    const element = document.createElement(tag);
+    element.textContent = text;
+    return element;
+  };
+  const usageText = (usage) => {
+    const parts = [];
+    if (usage.model !== undefined) parts.push(usage.model);
+    if (usage.input !== undefined) parts.push('input ' + usage.input);
+    if (usage.output !== undefined) parts.push('output ' + usage.output);
+    if (usage.reasoning !== undefined) parts.push('reasoning ' + usage.reasoning);
+    if (usage.cacheRead !== undefined) parts.push('cache read ' + usage.cacheRead);
+    if (usage.cacheWrite !== undefined) parts.push('cache write ' + usage.cacheWrite);
+    if (usage.tokens !== undefined) parts.push('tokens ' + usage.tokens);
+    return parts.length === 0 ? 'reported' : parts.join(', ');
+  };
+  const renderEntry = (entry) => {
+    if (entry.type === 'text') return line('p', entry.text);
+    if (entry.type === 'tool') return line('p', 'Tool ' + entry.name + ' ' + entry.input);
+    if (entry.type === 'tool-result') {
+      const detail = entry.detail === undefined ? '' : ': ' + entry.detail;
+      return line('p', 'Tool ' + entry.name + (entry.ok ? ' succeeded' : ' failed') + detail);
+    }
+    if (entry.type === 'status') return line('p', entry.text);
+    return line('p', 'Usage: ' + usageText(entry.usage));
+  };
+  const render = (turn) => {
+    section.replaceChildren(line('h2', 'Current turn'));
+    if (turn === null) {
+      section.append(line('p', 'No turn has run.'));
+      return;
+    }
+    const issue = turn.issue === undefined ? '' : ' · issue #' + turn.issue;
+    section.append(line('p', turn.repositoryKey + ' · PR #' + turn.pullRequest + issue + ' · ' + turn.skill + ' · attempt ' + turn.attempt + ' · ' + turn.status));
+    if (turn.truncated) section.append(line('p', 'Earlier transcript entries were omitted.'));
+    const entries = document.createElement('div');
+    entries.id = 'turn-entries';
+    if (turn.entries.length === 0) entries.append(line('p', 'No output yet.'));
+    else for (const entry of turn.entries) entries.append(renderEntry(entry));
+    section.append(entries);
+  };
+  const poll = async () => {
+    try {
+      const response = await fetch('/turn.json', { cache: 'no-store' });
+      if (!response.ok) return;
+      render(await response.json());
+    } catch {
+      // A transient poll failure leaves the previous transcript in place.
+    }
+  };
+  poll();
+  setInterval(poll, 2000);
+})();
+</script>`;
+
 /** Render the overview as a small server-rendered HTML page. */
-function renderHtml(snapshot: StatusSnapshot): string {
+function renderHtml(snapshot: StatusSnapshot, turn: TurnTranscript | null): string {
   const sections = snapshot.repositories.map(renderRepository).join('\n');
   return `<!doctype html>
 <html lang="en">
@@ -126,7 +247,9 @@ function renderHtml(snapshot: StatusSnapshot): string {
 <body>
 <h1>Orchestrator status</h1>
 <p>Generated at ${escapeHtml(snapshot.generatedAt)}</p>
+${renderTurn(turn)}
 ${sections}
+${TURN_POLL_SCRIPT}
 </body>
 </html>`;
 }
@@ -153,6 +276,7 @@ async function handle(
   response: ServerResponse,
   cache: SnapshotCache,
   secrets: readonly string[],
+  transcript: TurnTranscriptStore | undefined,
 ): Promise<void> {
   const method = request.method ?? 'GET';
   if (method !== 'GET' && method !== 'HEAD') {
@@ -163,7 +287,8 @@ async function handle(
   const path = requestPath(request);
   if (path === '/') {
     const snapshot = await cache.get();
-    respond(response, 200, HTML_CONTENT_TYPE, redact(renderHtml(snapshot), secrets), head);
+    const turn = transcript?.snapshot() ?? null;
+    respond(response, 200, HTML_CONTENT_TYPE, redact(renderHtml(snapshot, turn), secrets), head);
     return;
   }
   if (path === '/status.json') {
@@ -171,12 +296,20 @@ async function handle(
     respond(response, 200, JSON_CONTENT_TYPE, redact(JSON.stringify(snapshot), secrets), head);
     return;
   }
+  if (path === '/turn.json') {
+    // The transcript is read straight from the store: no provider read and no
+    // snapshot cache, so entries produced since the last request appear at once.
+    const turn = transcript?.snapshot() ?? null;
+    respond(response, 200, JSON_CONTENT_TYPE, redact(JSON.stringify(turn), secrets), head);
+    return;
+  }
   respond(response, 404, TEXT_CONTENT_TYPE, 'Not Found', head);
 }
 
 /**
  * Start the read-only status listener. It serves the HTML overview at `/`, the
- * same snapshot as JSON at `/status.json`, and refuses every other method.
+ * same snapshot as JSON at `/status.json`, the live turn transcript at
+ * `/turn.json`, and refuses every other method.
  */
 export async function startStatusServer(options: StatusServerOptions): Promise<StatusServer> {
   const secrets = [...(options.secrets ?? [])].filter((secret) => secret !== '');
@@ -186,7 +319,7 @@ export async function startStatusServer(options: StatusServerOptions): Promise<S
     () => Date.now(),
   );
   const server = createServer((request, response) => {
-    void handle(request, response, cache, secrets).catch(() => {
+    void handle(request, response, cache, secrets, options.transcript).catch(() => {
       if (!response.headersSent) {
         response.writeHead(500, { 'content-type': TEXT_CONTENT_TYPE });
       }

@@ -6,6 +6,8 @@ import { FakeProvider } from '../provider/fake/fake-provider.js';
 import type { ProviderIssue, ProviderPullRequest } from '../provider/types.js';
 import { FakeRuntime } from '../runtime/fake/fake-runtime.js';
 import { LimitExceededError } from '../runtime/limits.js';
+import type { SandboxHandle } from '../runtime/sandbox.js';
+import { TurnTranscriptStore } from '../runtime/transcript.js';
 import type { AgentRuntime, TurnRequest } from '../runtime/types.js';
 import { WorkflowEngine } from './engine.js';
 import { FakeOpenspecCli } from './testing/fake-openspec.js';
@@ -39,10 +41,18 @@ function applyResult(overrides: Partial<TurnResult> = {}): TurnResult {
 class ScriptedRuntime implements AgentRuntime {
   readonly id = 'scripted';
   calls = 0;
-  constructor(private readonly behavior: (call: number) => Promise<TurnResult>) {}
-  async run(_request: TurnRequest): Promise<TurnResult> {
+  constructor(
+    private readonly behavior: (call: number, request: TurnRequest) => Promise<TurnResult>,
+  ) {}
+  async run(request: TurnRequest): Promise<TurnResult> {
     this.calls += 1;
-    return this.behavior(this.calls);
+    return this.behavior(this.calls, request);
+  }
+}
+
+class FailingSandbox extends FakeSandbox {
+  override async create(): Promise<SandboxHandle> {
+    throw new Error('provision failed');
   }
 }
 
@@ -53,6 +63,7 @@ interface Harness {
   openspec: FakeOpenspecCli;
   sandbox: FakeSandbox;
   messages: string[];
+  transcript: TurnTranscriptStore | undefined;
 }
 
 function harness(
@@ -64,6 +75,7 @@ function harness(
     provider?: FakeProvider;
     sandbox?: FakeSandbox;
     environment?: EnvironmentSpec;
+    transcript?: TurnTranscriptStore;
   } = {},
 ): Harness {
   const provider = options.provider ?? new FakeProvider();
@@ -84,9 +96,18 @@ function harness(
     baseBranch: 'main',
     ...(options.environment === undefined ? {} : { environment: options.environment }),
     maxReviseRounds: options.maxReviseRounds ?? 3,
+    ...(options.transcript === undefined ? {} : { transcript: options.transcript }),
     logger,
   });
-  return { provider, runtime, engine, openspec, sandbox, messages };
+  return {
+    provider,
+    runtime,
+    engine,
+    openspec,
+    sandbox,
+    messages,
+    transcript: options.transcript,
+  };
 }
 
 async function seedIssue(
@@ -602,6 +623,57 @@ describe('WorkflowEngine failure handling', () => {
     await h.engine.start(issue);
     expect(scripted.calls).toBe(1);
     expect(await labelsOf(h.provider, 100)).toContain(DEFAULT_LABELS.failed);
+  });
+});
+
+describe('WorkflowEngine turn transcript', () => {
+  it('registers and finishes a successful turn', async () => {
+    const transcript = new TurnTranscriptStore();
+    const h = harness({ transcript });
+    h.runtime.enqueue(proposeResult());
+    const issue = await seedIssue(h.provider);
+
+    await h.engine.start(issue);
+
+    const turn = transcript.snapshot();
+    expect(turn).toMatchObject({
+      repositoryKey: 'fake:acme/widget',
+      pullRequest: 100,
+      issue: 1,
+      skill: 'propose',
+      branch: 'openspec/issue-1',
+      attempt: 1,
+      status: 'finished',
+    });
+    expect(turn?.endedAt).toBeDefined();
+  });
+
+  it('keeps output reported before a failed turn', async () => {
+    const transcript = new TurnTranscriptStore();
+    const scripted = new ScriptedRuntime(async (_call, request) => {
+      request.onOutput?.({ type: 'text', text: 'partial output' });
+      throw new LimitExceededError('steps');
+    });
+    const h = harness({ runtime: scripted, transcript });
+    const issue = await seedIssue(h.provider);
+
+    await h.engine.start(issue);
+
+    const turn = transcript.snapshot();
+    expect(turn?.status).toBe('failed');
+    expect(turn?.entries).toEqual([{ type: 'text', text: 'partial output' }]);
+  });
+
+  it('reports a failure before the runtime starts', async () => {
+    const transcript = new TurnTranscriptStore();
+    const h = harness({ transcript, sandbox: new FailingSandbox() });
+    const issue = await seedIssue(h.provider);
+
+    await h.engine.start(issue);
+
+    const turn = transcript.snapshot();
+    expect(turn?.status).toBe('failed');
+    expect(turn?.entries).toEqual([]);
   });
 });
 

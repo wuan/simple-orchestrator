@@ -13,6 +13,7 @@ import { FakeOpenspecCli } from './orchestrator/testing/fake-openspec.js';
 import { FakeSandbox } from './orchestrator/testing/fake-sandbox.js';
 import { FakeProvider } from './provider/fake/fake-provider.js';
 import { FakeRuntime } from './runtime/fake/fake-runtime.js';
+import { TurnTranscriptStore } from './runtime/transcript.js';
 import { createService } from './service.js';
 
 function proposeResult(): TurnResult {
@@ -82,6 +83,35 @@ describe('createService container environment', () => {
 
     expect(runtime.requests).toHaveLength(1);
     expect(runtime.requests[0]?.environment).toBeUndefined();
+  });
+});
+
+describe('createService turn transcript', () => {
+  it('shares one transcript store with every poller and exposes it', async () => {
+    const transcript = new TurnTranscriptStore();
+    const runtime = new FakeRuntime();
+    runtime.enqueue(proposeResult());
+    const provider = new FakeProvider();
+    provider.seedIssue({ number: 1, labels: ['openspec'] });
+
+    const service = await createService(config(), {
+      credentials: new EnvCredentialResolver({ ANY_VALUE: '1' }),
+      providerFactory: () => provider,
+      sandboxFactory: () => new FakeSandbox(),
+      runtime,
+      openspec: new FakeOpenspecCli(),
+      transcript,
+    });
+    await service.repositories[0]?.poller.pollOnce();
+
+    expect(service.transcript).toBe(transcript);
+    expect(runtime.requests[0]?.onOutput).toBeTypeOf('function');
+    expect(transcript.snapshot()).toMatchObject({
+      repositoryKey: 'fake:acme/widget',
+      pullRequest: 100,
+      skill: 'propose',
+      status: 'finished',
+    });
   });
 });
 

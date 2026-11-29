@@ -11,6 +11,7 @@ import type { RepoProvider } from './provider/types.js';
 import { LimitedRuntime } from './runtime/limits.js';
 import { RepositoryStore } from './runtime/repository-store.js';
 import { WorktreeSandbox, type Sandbox } from './runtime/sandbox.js';
+import { TurnTranscriptStore } from './runtime/transcript.js';
 import type { AgentRuntime } from './runtime/types.js';
 import { UnconfiguredRuntime } from './runtime/unconfigured.js';
 import { NodeCommandRunner } from './system/commands.js';
@@ -36,6 +37,8 @@ export interface Service {
   repositories: ServiceRepository[];
   /** Resolved credential values, keyed by `repoKey`, used to seed a redactor. */
   credentials: Map<string, string>;
+  /** The one live transcript store shared by every poller and the status view. */
+  transcript: TurnTranscriptStore;
 }
 
 export interface BuildServiceOptions {
@@ -47,6 +50,8 @@ export interface BuildServiceOptions {
   /** Builds the runtime from configuration; used when `runtime` is not supplied. */
   runtimeFactory?: (config: OrchestratorConfig) => AgentRuntime;
   openspec?: OpenspecCli;
+  /** The transcript store to share; defaults to a new bounded store. */
+  transcript?: TurnTranscriptStore;
   logger?: (message: string) => void;
   /**
    * Build the poller logger from the credentials resolved at startup. When
@@ -94,6 +99,7 @@ export async function createService(
   );
   const openspec = options.openspec ?? new NodeOpenspecCli(new NodeCommandRunner());
   const store = new RepositoryStore({ root: config.workspace.root });
+  const transcript = options.transcript ?? new TurnTranscriptStore();
   const logger = options.logger ?? options.loggerFactory?.(credentials);
   const sandboxFactory: SandboxFactory =
     options.sandboxFactory ??
@@ -124,10 +130,11 @@ export async function createService(
       ...(repo.environment === undefined ? {} : { environment: repo.environment }),
       limits: config.limits,
       maxReviseRounds: repo.maxReviseRounds,
+      transcript,
       logger,
     });
     return { key, repo, intervalSeconds: repo.pollIntervalSeconds, poller, provider };
   });
 
-  return { repositories, credentials };
+  return { repositories, credentials, transcript };
 }

@@ -26,6 +26,7 @@ import type {
 import { LimitExceededError } from '../runtime/limits.js';
 import { assertPushAllowed, PermissionError } from '../runtime/policy.js';
 import { BaseIntegrationError, type Sandbox, type SandboxHandle } from '../runtime/sandbox.js';
+import type { TurnOutput, TurnTranscriptStore } from '../runtime/transcript.js';
 import type { AgentRuntime } from '../runtime/types.js';
 import { decide, type WorkflowAction } from './decision.js';
 import { allPhaseLabels, issueNumberFromBranch, labelForPhase, phaseFromLabels } from './labels.js';
@@ -51,6 +52,8 @@ export interface WorkflowEngineOptions {
   environment?: EnvironmentSpec;
   limits?: Limits;
   maxReviseRounds?: number;
+  /** Shared store for the live transcript the status view serves. */
+  transcript?: TurnTranscriptStore;
   logger?: (message: string) => void;
 }
 
@@ -214,6 +217,7 @@ export class WorkflowEngine {
   private readonly environment: EnvironmentSpec | undefined;
   private readonly limits: Limits;
   private readonly maxReviseRounds: number;
+  private readonly transcript: TurnTranscriptStore | undefined;
   private readonly logger: (message: string) => void;
 
   private botLogin: string | undefined;
@@ -232,6 +236,7 @@ export class WorkflowEngine {
     this.environment = options.environment;
     this.limits = options.limits ?? DEFAULT_LIMITS;
     this.maxReviseRounds = options.maxReviseRounds ?? 3;
+    this.transcript = options.transcript;
     this.logger = options.logger ?? (() => {});
   }
 
@@ -472,23 +477,39 @@ export class WorkflowEngine {
     this.logger(
       `PR #${pullRequest.ref.number}: starting ${skill} turn (branch ${pullRequest.branch})`,
     );
+    // Register before provisioning so the status view shows the workflow
+    // context while the workspace is prepared, and reports a failure even when
+    // the sandbox or push fails before or after the agent.
+    const issueNumber =
+      pullRequest.linkedIssue?.number ?? issueNumberFromBranch(pullRequest.branch) ?? undefined;
+    this.transcript?.register({
+      repositoryKey: `${this.provider.id}:${pullRequest.ref.repo.owner}/${pullRequest.ref.repo.name}`,
+      pullRequest: pullRequest.ref.number,
+      ...(issueNumber === undefined ? {} : { issue: issueNumber }),
+      skill,
+      branch: pullRequest.branch,
+      attempt: 1,
+    });
     // A caller that already provisioned a workspace for its own check hands it
     // in so the turn does not provision a second one; the turn owns disposal.
-    const handle = existingHandle ?? (await this.sandbox.create({ branch: pullRequest.branch }));
     // Usage the runtime streams and the wall clock the orchestrator measures are
     // collected outside the try so the failure path can report both.
     const reported: TurnUsage = {};
     let attempts = 0;
+    let succeeded = false;
+    let handle: SandboxHandle | undefined;
     const startedAt = Date.now();
     try {
+      handle = existingHandle ?? (await this.sandbox.create({ branch: pullRequest.branch }));
+      const turnHandle = handle;
       // The branch tip is read around every turn: a turn that commits nothing
       // is detected from repository state, not from the runtime's self-report
       // (the embedded adapter always reports an empty commit list), and an
       // apply turn's own commits are read from `beforeTip..HEAD` to reconcile
       // the pull request title. The base merge, if any, is committed while
       // provisioning, before this first read.
-      const beforeTip = await handle.head();
-      const pendingBaseIntegration = !(await handle.baseIntegrated());
+      const beforeTip = await turnHandle.head();
+      const pendingBaseIntegration = !(await turnHandle.baseIntegrated());
       const context = this.buildContext(
         skill,
         pullRequest,
@@ -500,13 +521,17 @@ export class WorkflowEngine {
       );
       const result = await this.withRetry(turn, () => {
         attempts += 1;
+        this.transcript?.beginAttempt(attempts);
         return this.runtime.run({
           context,
-          workspace: handle.workspace,
-          store: handle.store,
+          workspace: turnHandle.workspace,
+          store: turnHandle.store,
           environment: this.environment,
           limits: this.limits,
           onUsage: (usage) => accumulateUsage(reported, usage),
+          ...(this.transcript === undefined
+            ? {}
+            : { onOutput: (output: TurnOutput) => this.transcript?.append(output) }),
         });
       });
       // Combine what the runtime reported with the time and attempts the
@@ -517,7 +542,7 @@ export class WorkflowEngine {
       // that commits nothing would leave the workflow parked where no review
       // drives it again, so both fail. A review-driven revise turn and a
       // review-driven follow-up apply turn may legitimately commit nothing.
-      const madeProgress = (await handle.head()) !== beforeTip;
+      const madeProgress = (await turnHandle.head()) !== beforeTip;
       const initialApply = skill === 'apply' && !followUp;
       const stalledPropose = skill === 'propose' && trigger === null;
       if (!madeProgress && (initialApply || stalledPropose)) {
@@ -529,11 +554,12 @@ export class WorkflowEngine {
         // a legitimate outcome: report it, leave the pull request ready for
         // review, and keep IMPLEMENTING so a later review can drive another
         // turn. Publishing is skipped because there is nothing new to publish.
-        if (!(await handle.baseIntegrated())) throw new BaseIntegrationError(this.baseBranch);
+        if (!(await turnHandle.baseIntegrated())) throw new BaseIntegrationError(this.baseBranch);
         await this.postTurn(pullRequest, result, usage, reviews);
         await this.provider.markPullRequestReady(pullRequest.ref);
         await this.setPhase(pullRequest, 'implementing');
         this.logger(`${turn} succeeded with no commits`);
+        succeeded = true;
         return;
       }
       // A turn's commits live only in the throwaway worktree, so publish the
@@ -543,15 +569,15 @@ export class WorkflowEngine {
       // The branch must be on the current base before it is published: a turn
       // that left the base merge unresolved fails instead of pushing a stale
       // branch (and leaving an unmergeable pull request).
-      if (!(await handle.baseIntegrated())) throw new BaseIntegrationError(this.baseBranch);
-      await this.provider.push({ branch: pullRequest.branch, destination: handle.workspace });
+      if (!(await turnHandle.baseIntegrated())) throw new BaseIntegrationError(this.baseBranch);
+      await this.provider.push({ branch: pullRequest.branch, destination: turnHandle.workspace });
       await this.postTurn(pullRequest, result, usage, reviews);
       const commits =
         result.commits.length === 0 ? 'no commits' : `commits ${result.commits.join(', ')}`;
       this.logger(`${turn} succeeded with ${commits}`);
 
       if (skill === 'propose') {
-        const readiness = await evaluateReadiness(this.openspec, handle.workspace);
+        const readiness = await evaluateReadiness(this.openspec, turnHandle.workspace);
         this.logger(
           `${turn}: readiness ${readiness.ready ? 'ready' : 'not ready'} (${readiness.reason})`,
         );
@@ -570,10 +596,11 @@ export class WorkflowEngine {
         // now so a human can review and merge it. A failure here falls through
         // to the catch and marks the workflow failed rather than leaving a
         // task-complete pull request stuck in draft.
-        await this.reconcileTitle(pullRequest, handle, beforeTip, reviews);
+        await this.reconcileTitle(pullRequest, turnHandle, beforeTip, reviews);
         await this.provider.markPullRequestReady(pullRequest.ref);
         await this.setPhase(pullRequest, 'implementing');
       }
+      succeeded = true;
     } catch (error) {
       this.logger(`${turn} failed: ${describeError(error)}`);
       // The failure comment reports the partial usage, elapsed time, and
@@ -586,7 +613,8 @@ export class WorkflowEngine {
         ...(detail === undefined ? {} : { detail }),
       });
     } finally {
-      await handle.dispose();
+      this.transcript?.finish(succeeded ? 'finished' : 'failed');
+      await handle?.dispose();
     }
   }
 

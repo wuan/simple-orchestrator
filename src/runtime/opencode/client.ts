@@ -1,6 +1,7 @@
 import type { EnvironmentSpec } from '../../config/types.js';
 import type { RepoRef, TurnSkill, TurnUsage } from '../../domain/types.js';
 import type { HardwareManifest } from '../hardware.js';
+import type { TurnOutput } from '../transcript.js';
 
 export interface OpenCodeSkillRequest {
   skill: TurnSkill;
@@ -16,6 +17,8 @@ export interface OpenCodeSkillRequest {
   hardware?: HardwareManifest;
   signal?: AbortSignal;
   onUsage?: (usage: Partial<TurnUsage>) => void;
+  /** Called with each normalized fragment of the agent's live output. */
+  onOutput?: (output: TurnOutput) => void;
 }
 
 /** The fields a skill run contributes to a turn result (everything but `skill`). */

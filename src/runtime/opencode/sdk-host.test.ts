@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { TurnUsage } from '../../domain/types.js';
+import type { TurnOutput } from '../transcript.js';
 import type { SessionModel } from './sdk-client.js';
 import {
   assertTurnSucceeded,
@@ -37,7 +38,12 @@ interface FakeMessage {
 }
 type Transcript = ReadonlyArray<FakeMessage>;
 
-function fakeSdk(transcripts: Transcript[]) {
+interface FakeEvent {
+  type?: string;
+  data?: Record<string, unknown>;
+}
+
+function fakeSdk(transcripts: Transcript[], eventScripts: FakeEvent[][] = []) {
   const calls = {
     createOptions: [] as unknown[],
     sessions: [] as {
@@ -49,6 +55,7 @@ function fakeSdk(transcripts: Transcript[]) {
     prompts: [] as RecordedCall[],
     waits: [] as RecordedCall[],
     contexts: [] as RecordedCall[],
+    subscriptions: [] as { types?: string[]; signal?: AbortSignal }[],
     closed: 0,
   };
   const loader: SdkLoader = async () => ({
@@ -80,6 +87,29 @@ function fakeSdk(transcripts: Transcript[]) {
             context: (input: { sessionID: string }, requestOptions?: { signal?: AbortSignal }) => {
               calls.contexts.push({ ...input, signal: requestOptions?.signal });
               return Promise.resolve(transcripts.shift() ?? []);
+            },
+          },
+          events: {
+            subscribe(input: { types?: string[]; signal?: AbortSignal }) {
+              calls.subscriptions.push(input);
+              return (async function* () {
+                input.signal?.throwIfAborted();
+                for (const event of eventScripts.shift() ?? []) {
+                  input.signal?.throwIfAborted();
+                  yield event;
+                }
+                // Hold the stream open until the turn aborts it, so a turn
+                // without an idle event exercises the cleanup path.
+                if (input.signal !== undefined) {
+                  await new Promise<void>((_resolve, reject) => {
+                    input.signal?.addEventListener(
+                      'abort',
+                      () => reject(new DOMException('aborted', 'AbortError')),
+                      { once: true },
+                    );
+                  });
+                }
+              })();
             },
           },
           close: () => {
@@ -422,6 +452,103 @@ describe('createEmbeddedHostFactory', () => {
     expect(calls.prompts[0]?.signal).toBe(controller.signal);
     expect(calls.waits[0]?.signal).toBe(controller.signal);
     expect(calls.contexts[0]?.signal).toBe(controller.signal);
+  });
+
+  it('reports text, tools, status, and usage in order and excludes reasoning', async () => {
+    const { loader, calls } = fakeSdk(
+      [[{ type: 'assistant', content: [{ type: 'text', text: 'done' }] }]],
+      [
+        [
+          { type: 'session.step.started', data: { sessionID: 'session-1' } },
+          { type: 'session.text.delta', data: { sessionID: 'session-1', delta: 'hello ' } },
+          { type: 'session.reasoning.delta', data: { sessionID: 'session-1', delta: 'thinking' } },
+          { type: 'session.text.delta', data: { sessionID: 'session-1', delta: 'world' } },
+          { type: 'session.text.delta', data: { sessionID: 'other', delta: 'ignore me' } },
+          {
+            type: 'session.tool.input.started',
+            data: { sessionID: 'session-1', id: 't1', name: 'bash' },
+          },
+          {
+            type: 'session.tool.called',
+            data: { sessionID: 'session-1', id: 't1', input: { command: 'ls' } },
+          },
+          {
+            type: 'session.tool.success',
+            data: {
+              sessionID: 'session-1',
+              id: 't1',
+              content: [{ type: 'text', text: 'file.txt' }],
+            },
+          },
+          {
+            type: 'session.usage.updated',
+            data: {
+              sessionID: 'session-1',
+              tokens: { input: 1, output: 2, reasoning: 3, cache: { read: 4, write: 5 } },
+            },
+          },
+          { type: 'session.step.ended', data: { sessionID: 'session-1', finish: 'stop' } },
+          { type: 'session.idle', data: { sessionID: 'session-1' } },
+        ],
+      ],
+    );
+    const host = await createEmbeddedHostFactory({}, loader)();
+    const entries: TurnOutput[] = [];
+
+    const result = await host.runPrompt({
+      sessionID: 'session-1',
+      text: 'do the thing',
+      onOutput: (entry) => entries.push(entry),
+    });
+
+    expect(result.text).toBe('done');
+    expect(entries).toEqual([
+      { type: 'status', text: 'Step started' },
+      { type: 'text', text: 'hello ' },
+      { type: 'text', text: 'world' },
+      { type: 'tool', name: 'bash', input: '{"command":"ls"}' },
+      { type: 'tool-result', name: 'bash', ok: true, detail: 'file.txt' },
+      {
+        type: 'usage',
+        usage: { input: 1, output: 2, reasoning: 3, cacheRead: 4, cacheWrite: 5, tokens: 15 },
+      },
+      { type: 'status', text: 'Step ended (stop)' },
+    ]);
+    expect(calls.subscriptions[0]?.types).toContain('session.text.delta');
+  });
+
+  it('does not subscribe when no output callback is supplied', async () => {
+    const { loader, calls } = fakeSdk([
+      [{ type: 'assistant', content: [{ type: 'text', text: 'done' }] }],
+    ]);
+    const host = await createEmbeddedHostFactory({}, loader)();
+
+    const result = await host.runPrompt({ sessionID: 'session-1', text: 'do the thing' });
+
+    expect(result.text).toBe('done');
+    expect(calls.subscriptions).toHaveLength(0);
+  });
+
+  it('stops the event subscription when the turn fails', async () => {
+    const { loader, calls } = fakeSdk(
+      [[{ type: 'assistant', finish: 'error', content: [], error: { message: 'boom' } }]],
+      [[{ type: 'session.text.delta', data: { sessionID: 'session-1', delta: 'partial' } }]],
+    );
+    const host = await createEmbeddedHostFactory({}, loader)();
+    const controller = new AbortController();
+    const entries: TurnOutput[] = [];
+
+    await expect(
+      host.runPrompt({
+        sessionID: 'session-1',
+        text: 'do the thing',
+        signal: controller.signal,
+        onOutput: (entry) => entries.push(entry),
+      }),
+    ).rejects.toThrowError(/boom/);
+
+    expect(entries).toEqual([{ type: 'text', text: 'partial' }]);
+    expect(calls.subscriptions[0]?.signal?.aborted).toBe(true);
   });
 
   it('closes the underlying host', async () => {

@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest';
 
 import { EnvCredentialResolver } from './config/credentials.js';
 import { main, parseCliArgs } from './index.js';
+import { TurnTranscriptStore } from './runtime/transcript.js';
+import type { BuildServiceOptions } from './service.js';
 import type { StatusServerFactory, StatusServerOptions } from './status/server.js';
 
 const FAKE_CONFIG = `
@@ -216,6 +218,7 @@ async function runWithConfig(
   yaml: string,
   argv: string[],
   statusServerFactory?: StatusServerFactory,
+  serviceOptions?: Partial<BuildServiceOptions>,
 ): Promise<number> {
   const dir = mkdtempSync(join(tmpdir(), 'orchestrator-status-'));
   try {
@@ -231,6 +234,7 @@ async function runWithConfig(
       stderr: err.write,
       signal: controller.signal,
       ...(statusServerFactory === undefined ? {} : { statusServerFactory }),
+      ...(serviceOptions === undefined ? {} : { serviceOptions }),
     });
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -287,5 +291,19 @@ describe('status UI startup', () => {
 
     expect(code).toBe(0);
     expect(recorder.calls).toHaveLength(0);
+  });
+
+  it('gives the listener the same transcript store the pollers use', async () => {
+    const transcript = new TurnTranscriptStore();
+    const recorder = recordingStatusFactory();
+    const code = await runWithConfig(
+      `${FAKE_CONFIG}\nstatus:\n  enabled: true\n`,
+      [],
+      recorder.factory,
+      { transcript },
+    );
+
+    expect(code).toBe(0);
+    expect(recorder.calls[0]?.transcript).toBe(transcript);
   });
 });

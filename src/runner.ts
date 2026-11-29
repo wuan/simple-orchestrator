@@ -13,6 +13,7 @@ import type { OpenCodeSkillRequest, OpenCodeSkillResult } from './runtime/openco
 import { EmbeddedOpenCodeClient } from './runtime/opencode/sdk-client.js';
 import { createEmbeddedHostFactory, parseModelRef } from './runtime/opencode/sdk-host.js';
 import { resolveSdkVersion } from './runtime/opencode/sdk-version.js';
+import type { TurnOutput } from './runtime/transcript.js';
 
 /** The JSON request the host writes to a turn container's stdin. */
 export interface RunnerRequest {
@@ -37,6 +38,7 @@ export interface RunnerRequest {
 export type RunnerEvent =
   | { type: 'ready'; sdkVersion: string }
   | { type: 'usage'; usage: Partial<TurnUsage> }
+  | { type: 'output'; entry: TurnOutput }
   | { type: 'result'; result: OpenCodeSkillResult }
   | { type: 'error'; error: string };
 
@@ -250,6 +252,7 @@ export async function runRunner(input: string, deps: RunnerDeps): Promise<number
       workspace: request.workspace,
       prompt: request.prompt,
       onUsage: (usage) => deps.write({ type: 'usage', usage }),
+      onOutput: (entry) => deps.write({ type: 'output', entry }),
     });
     deps.write({ type: 'result', result });
     return 0;

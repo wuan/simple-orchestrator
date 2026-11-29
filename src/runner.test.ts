@@ -136,6 +136,40 @@ describe('runRunner', () => {
     expect(h.client.disposed).toBe(true);
   });
 
+  it('streams normalized output events before the result', async () => {
+    const h = harness(async (r) => {
+      r.onOutput?.({ type: 'text', text: 'hello' });
+      r.onOutput?.({ type: 'tool', name: 'bash', input: 'ls' });
+      return RESULT;
+    });
+    const code = await run(h, request());
+
+    expect(code).toBe(0);
+    expect(h.events.filter((event) => event.type === 'output')).toEqual([
+      { type: 'output', entry: { type: 'text', text: 'hello' } },
+      { type: 'output', entry: { type: 'tool', name: 'bash', input: 'ls' } },
+    ]);
+    expect(h.events.at(-1)).toEqual({ type: 'result', result: RESULT });
+  });
+
+  it('streams output reported before a later failure', async () => {
+    const h = harness(async (r) => {
+      r.onOutput?.({ type: 'status', text: 'working' });
+      throw new Error('the model errored');
+    });
+    const code = await run(h, request());
+
+    expect(code).toBe(1);
+    expect(h.events).toContainEqual({
+      type: 'output',
+      entry: { type: 'status', text: 'working' },
+    });
+    expect(h.events.at(-1)).toEqual({ type: 'error', error: 'the model errored' });
+    expect(h.events.findIndex((e) => e.type === 'output')).toBeLessThan(
+      h.events.findIndex((e) => e.type === 'error'),
+    );
+  });
+
   it('maps a malformed request to an error without creating a client', async () => {
     const h = harness(async () => RESULT);
     const code = await run(h, 'not json');

@@ -1,4 +1,5 @@
 import type { TurnUsage } from '../../domain/types.js';
+import type { TurnOutput } from '../transcript.js';
 import type { OpenCodeClient, OpenCodeSkillRequest, OpenCodeSkillResult } from './client.js';
 
 /** A provider/model reference for a session. */
@@ -38,6 +39,7 @@ export interface OpenCodeHost {
     text: string;
     signal?: AbortSignal;
     onUsage?: (usage: Partial<TurnUsage>) => void;
+    onOutput?: (output: TurnOutput) => void;
   }): Promise<OpenCodePromptResult>;
   /** Release the host and its resources. */
   close(): Promise<void>;
@@ -93,6 +95,7 @@ export class EmbeddedOpenCodeClient implements OpenCodeClient {
       text: request.prompt,
       signal: request.signal,
       ...(request.onUsage === undefined ? {} : { onUsage: request.onUsage }),
+      ...(request.onOutput === undefined ? {} : { onOutput: request.onOutput }),
     });
     return {
       commits: [],

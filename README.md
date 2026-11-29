@@ -382,17 +382,27 @@ status:
   port: 8787
 ```
 
-Enable it and start the long-running poller; `GET /` renders an HTML page and
-`GET /status.json` returns the same snapshot as JSON. Every other HTTP method is
-refused with `405`, and the view only reads through the provider, so it never
-changes a label, comment, or pull request. The listener runs only alongside the
-poll loop, never a `--once` sweep, and stops with the service.
+Enable it and start the long-running poller; `GET /` renders an HTML page,
+`GET /status.json` returns the overview snapshot as JSON, and `GET /turn.json`
+returns the current turn's live transcript. The overview refreshes the transcript
+from `/turn.json` while a turn runs. Every other HTTP method is refused with
+`405`. The overview only reads through the provider, and the transcript is read
+from an in-memory store, so neither route changes a label, comment, or pull
+request. The listener runs only alongside the poll loop, never a `--once` sweep,
+and stops with the service.
+
+The transcript is ephemeral and bounded: it holds the active turn (and the last
+finished turn until the next starts), drops the oldest entries when its entry or
+character cap is reached, and marks the response as truncated. Resolved
+credentials are redacted before serving. Nothing is persisted across restarts.
 
 The listener binds to loopback by default because the view exposes private
-repository titles. Set `host` to an explicit address (for example `0.0.0.0`) to
-reach it from elsewhere. **No authentication is provided**: the orchestrator is
-expected to run in a private subnet, so put remote access behind a reverse proxy
-that terminates TLS and controls who can reach the port. See
+repository titles and, once enabled, the live agent transcript. Set `host` to an
+explicit address (for example `0.0.0.0`) to reach it from elsewhere. **No
+authentication is provided**: the orchestrator is expected to run in a private
+subnet, so put remote access behind a reverse proxy that terminates TLS and
+controls who can reach the port. A transcript can include file contents,
+commands, and code the agent read, so treat the listener as sensitive. See
 [docs/configuration.md](docs/configuration.md#status) for the fields.
 
 ### Local smoke test

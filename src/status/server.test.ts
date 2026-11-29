@@ -3,7 +3,16 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_LABELS } from '../config/types.js';
 import { FakeProvider } from '../provider/fake/fake-provider.js';
 import type { ProviderIssue } from '../provider/types.js';
+import { TurnTranscriptStore } from '../runtime/transcript.js';
 import { startStatusServer, type StatusServerOptions } from './server.js';
+
+const TURN = {
+  repositoryKey: 'fake:acme/widget',
+  pullRequest: 10,
+  issue: 1,
+  skill: 'propose' as const,
+  branch: 'openspec/issue-1',
+};
 
 /** A fake provider that counts snapshot reads and can delay them. */
 class CountingProvider extends FakeProvider {
@@ -145,5 +154,117 @@ describe('startStatusServer', () => {
       expect(json).not.toContain('super-secret-token');
       expect(json).toContain('[redacted]');
     });
+  });
+
+  it('answers /turn.json with no turn before any turn has run', async () => {
+    const provider = new CountingProvider();
+    const transcript = new TurnTranscriptStore();
+
+    await withServer(options(provider, { transcript }), async (baseUrl) => {
+      const response = await fetch(`${baseUrl}/turn.json`);
+
+      expect(response.status).toBe(200);
+      expect(await response.json()).toBeNull();
+      expect(provider.reads).toBe(0);
+    });
+  });
+
+  it('serves new transcript entries immediately without reading the provider', async () => {
+    const provider = new CountingProvider();
+    const transcript = new TurnTranscriptStore();
+    transcript.register(TURN);
+
+    await withServer(options(provider, { transcript, refreshSeconds: 60 }), async (baseUrl) => {
+      transcript.append({ type: 'text', text: 'first' });
+      const first = (await (await fetch(`${baseUrl}/turn.json`)).json()) as {
+        entries: unknown[];
+      };
+      transcript.append({ type: 'status', text: 'second' });
+      const second = (await (await fetch(`${baseUrl}/turn.json`)).json()) as {
+        entries: unknown[];
+      };
+
+      expect(first.entries).toEqual([{ type: 'text', text: 'first' }]);
+      expect(second.entries).toEqual([
+        { type: 'text', text: 'first' },
+        { type: 'status', text: 'second' },
+      ]);
+      expect(provider.reads).toBe(0);
+    });
+  });
+
+  it('supports HEAD and refuses non-GET requests for /turn.json', async () => {
+    const provider = new CountingProvider();
+    const transcript = new TurnTranscriptStore();
+    transcript.register(TURN);
+
+    await withServer(options(provider, { transcript }), async (baseUrl) => {
+      const head = await fetch(`${baseUrl}/turn.json`, { method: 'HEAD' });
+      expect(head.status).toBe(200);
+      expect(await head.text()).toBe('');
+
+      const post = await fetch(`${baseUrl}/turn.json`, { method: 'POST' });
+      expect(post.status).toBe(405);
+      expect(provider.reads).toBe(0);
+    });
+  });
+
+  it('renders a running and a finished transcript on the overview', async () => {
+    const provider = new FakeProvider();
+    const transcript = new TurnTranscriptStore();
+    transcript.register(TURN);
+    transcript.append({ type: 'text', text: 'working on the change' });
+
+    await withServer(options(provider, { transcript }), async (baseUrl) => {
+      const running = await (await fetch(`${baseUrl}/`)).text();
+      expect(running).toContain('Current turn');
+      expect(running).toContain('fake:acme/widget');
+      expect(running).toContain('working on the change');
+      expect(running).toContain('running');
+
+      transcript.finish('finished');
+      const finished = await (await fetch(`${baseUrl}/`)).text();
+      expect(finished).toContain('finished');
+    });
+  });
+
+  it('escapes every rendered transcript entry', async () => {
+    const transcript = new TurnTranscriptStore();
+    transcript.register(TURN);
+    transcript.append({ type: 'text', text: '<script>alert("x")</script>' });
+    transcript.append({ type: 'tool', name: '<b>bash</b>', input: '"><img src=x>' });
+
+    await withServer(options(new FakeProvider(), { transcript }), async (baseUrl) => {
+      const html = await (await fetch(`${baseUrl}/`)).text();
+
+      expect(html).toContain('&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
+      expect(html).toContain('&lt;b&gt;bash&lt;/b&gt;');
+      expect(html).toContain('&quot;&gt;&lt;img src=x&gt;');
+      expect(html).not.toContain('<script>alert');
+    });
+  });
+
+  it('redacts credentials from the transcript and marks truncation', async () => {
+    const transcript = new TurnTranscriptStore({ maxEntries: 1 });
+    transcript.register(TURN);
+    transcript.append({ type: 'status', text: 'old' });
+    transcript.append({ type: 'text', text: 'secret super-secret-token' });
+
+    await withServer(
+      options(new FakeProvider(), { transcript, secrets: ['super-secret-token'] }),
+      async (baseUrl) => {
+        const json = (await (await fetch(`${baseUrl}/turn.json`)).json()) as {
+          truncated: boolean;
+          entries: { text: string }[];
+        };
+        const html = await (await fetch(`${baseUrl}/`)).text();
+
+        expect(json.truncated).toBe(true);
+        expect(json.entries).toEqual([{ type: 'text', text: 'secret [redacted]' }]);
+        expect(JSON.stringify(json)).not.toContain('super-secret-token');
+        expect(html).not.toContain('super-secret-token');
+        expect(html).toContain('Earlier transcript entries were omitted.');
+      },
+    );
   });
 });

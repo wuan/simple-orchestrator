@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_LIMITS, type EnvironmentSpec } from '../../config/types.js';
 import type { NormalizedEvent, TurnContext, TurnSkill } from '../../domain/types.js';
 import type { HardwareManifest } from '../hardware.js';
+import { LimitedRuntime } from '../limits.js';
+import type { TurnOutput } from '../transcript.js';
 import type { TurnRequest } from '../types.js';
 import type { OpenCodeClient, OpenCodeSkillRequest, OpenCodeSkillResult } from './client.js';
 import { buildSkillPrompt, OpenCodeRuntime } from './opencode-runtime.js';
@@ -249,5 +251,32 @@ describe('OpenCodeRuntime', () => {
     const call = client.calls[0];
     expect(call?.hardware?.devices.map((device) => device.path)).toEqual(['/dev/qtpy2']);
     expect(call?.prompt).not.toContain('/dev/ambient');
+  });
+
+  it('forwards output entries through the runtime and the limits wrapper', async () => {
+    const client: OpenCodeClient = {
+      async runSkill(request) {
+        request.onOutput?.({ type: 'text', text: 'live output' });
+        return RESULTS[request.skill];
+      },
+    };
+    const seen: TurnOutput[] = [];
+
+    const result = await new LimitedRuntime(new OpenCodeRuntime(client)).run({
+      ...request('propose'),
+      onOutput: (entry) => seen.push(entry),
+    });
+
+    expect(seen).toEqual([{ type: 'text', text: 'live output' }]);
+    expect(result.summary).toBe(RESULTS.propose.summary);
+  });
+
+  it('leaves the turn unchanged when no output callback is supplied', async () => {
+    const client = new ScriptedClient(RESULTS);
+
+    const result = await new LimitedRuntime(new OpenCodeRuntime(client)).run(request('propose'));
+
+    expect(result.summary).toBe(RESULTS.propose.summary);
+    expect(client.calls[0]?.onOutput).toBeUndefined();
   });
 });

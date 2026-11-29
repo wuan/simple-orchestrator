@@ -16,6 +16,7 @@ import {
   type HardwareManifest,
 } from '../hardware.js';
 import { buildCachePrepareArgs, buildDockerRunArgs, type DockerCacheMount } from '../sandbox.js';
+import { parseTurnOutput, type TurnOutput } from '../transcript.js';
 import type { OpenCodeClient, OpenCodeSkillRequest, OpenCodeSkillResult } from './client.js';
 import { resolveSdkVersion } from './sdk-version.js';
 
@@ -99,6 +100,7 @@ export function resolveEnvironmentPull(environment: EnvironmentSpec): Environmen
 interface ParsedEvent {
   ready?: string;
   usage?: Partial<TurnUsage>;
+  output?: TurnOutput;
   result?: OpenCodeSkillResult;
   error?: string;
   protocol?: string;
@@ -123,6 +125,11 @@ function parseEvent(line: string): ParsedEvent {
         : { protocol: 'the container returned a ready event without an SDK version' };
     case 'usage':
       return { usage: record['usage'] as Partial<TurnUsage> | undefined };
+    case 'output': {
+      // A malformed transcript entry is ignored rather than failing the turn.
+      const entry = parseTurnOutput(record['entry']);
+      return entry === undefined ? {} : { output: entry };
+    }
     case 'result':
       return { result: record['result'] as OpenCodeSkillResult | undefined };
     case 'error':
@@ -340,6 +347,7 @@ export class ContainerOpenCodeClient implements OpenCodeClient {
         const event = parseEvent(line);
         if (event.ready !== undefined) imageSdkVersion = event.ready;
         if (event.usage !== undefined) request.onUsage?.(event.usage);
+        if (event.output !== undefined) request.onOutput?.(event.output);
         if (event.result !== undefined) result = event.result;
         if (event.error !== undefined) failure = event.error;
         if (event.protocol !== undefined) protocolError = event.protocol;

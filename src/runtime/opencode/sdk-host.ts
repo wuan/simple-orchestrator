@@ -1,4 +1,5 @@
 import type { TurnUsage } from '../../domain/types.js';
+import type { TurnOutput } from '../transcript.js';
 import type { OpenCodeHost, OpenCodeHostFactory, SessionModel } from './sdk-client.js';
 
 /**
@@ -53,7 +54,16 @@ interface SdkSessions {
 }
 interface SdkHost {
   sessions: SdkSessions;
+  /** The host's event stream; subscribed per turn to report live output. */
+  events: {
+    subscribe(input: { types?: string[]; signal?: AbortSignal }): AsyncIterable<SdkEvent>;
+  };
   close(): Promise<void>;
+}
+/** A session event as the host emits it: a type and its payload. */
+interface SdkEvent {
+  type?: string;
+  data?: Record<string, unknown>;
 }
 interface SdkModule {
   OpenCode: { create(options?: unknown): Promise<SdkHost> };
@@ -212,6 +222,195 @@ export function extractUsage(messages: ReadonlyArray<SdkMessage>): TurnUsage | u
   return usage;
 }
 
+/** Session events that carry transcript-worthy output. */
+const TRANSCRIPT_EVENT_TYPES = [
+  'session.text.delta',
+  'session.tool.input.started',
+  'session.tool.called',
+  'session.tool.success',
+  'session.tool.failed',
+  'session.step.started',
+  'session.step.ended',
+  'session.retry.scheduled',
+  'session.usage.updated',
+  'session.idle',
+];
+
+/** Tool inputs and result details are truncated so one tool cannot flood the view. */
+const TOOL_INPUT_LIMIT = 400;
+const TOOL_DETAIL_LIMIT = 400;
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function textOf(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined;
+}
+
+function numberAt(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+}
+
+function truncate(value: string, limit: number): string {
+  return value.length <= limit ? value : value.slice(0, limit);
+}
+
+function serializeToolInput(input: unknown): string {
+  if (typeof input === 'string') return truncate(input, TOOL_INPUT_LIMIT);
+  try {
+    return truncate(JSON.stringify(input) ?? '', TOOL_INPUT_LIMIT);
+  } catch {
+    return '[unserializable input]';
+  }
+}
+
+/** Summarize a tool success payload as text, falling back to the file part's URI. */
+function summarizeToolContent(content: unknown): string | undefined {
+  if (!Array.isArray(content)) return undefined;
+  const parts: string[] = [];
+  for (const part of content) {
+    const record = asRecord(part);
+    if (record === undefined) continue;
+    const text = textOf(record['text']);
+    if (text !== undefined) {
+      parts.push(text);
+      continue;
+    }
+    const uri = textOf(record['uri']);
+    if (uri !== undefined) parts.push(`[file] ${uri}`);
+  }
+  const joined = parts.join('\n').trim();
+  return joined === '' ? undefined : truncate(joined, TOOL_DETAIL_LIMIT);
+}
+
+/** Derive turn usage from the token buckets a session usage event reports. */
+function usageFromTokens(tokens: Record<string, unknown>): Partial<TurnUsage> | undefined {
+  const cache = asRecord(tokens['cache']);
+  const input = numberAt(tokens['input']);
+  const output = numberAt(tokens['output']);
+  const reasoning = numberAt(tokens['reasoning']);
+  const cacheRead = numberAt(cache?.['read']);
+  const cacheWrite = numberAt(cache?.['write']);
+  const usage: Partial<TurnUsage> = {};
+  if (input !== undefined) usage.input = input;
+  if (output !== undefined) usage.output = output;
+  if (reasoning !== undefined) usage.reasoning = reasoning;
+  if (cacheRead !== undefined) usage.cacheRead = cacheRead;
+  if (cacheWrite !== undefined) usage.cacheWrite = cacheWrite;
+  if (Object.keys(usage).length === 0) return undefined;
+  usage.tokens =
+    (input ?? 0) + (output ?? 0) + (reasoning ?? 0) + (cacheRead ?? 0) + (cacheWrite ?? 0);
+  return usage;
+}
+
+/**
+ * Map one session event to a normalized transcript entry. Reasoning and raw
+ * event payloads are deliberately excluded; unknown types are ignored so a
+ * newer SDK cannot break a turn. Tool names arrive on the input-started event,
+ * so the pump remembers them for the call and result events that follow.
+ */
+function mapSessionEvent(event: SdkEvent, toolNames: Map<string, string>): TurnOutput | undefined {
+  const data = event.data ?? {};
+  switch (event.type) {
+    case 'session.reasoning.delta':
+    case 'session.reasoning.ended':
+      return undefined;
+    case 'session.text.delta': {
+      const delta = textOf(data['delta']);
+      return delta === undefined ? undefined : { type: 'text', text: delta };
+    }
+    case 'session.tool.input.started': {
+      const id = textOf(data['id']);
+      const name = textOf(data['name']);
+      if (id !== undefined && name !== undefined) toolNames.set(id, name);
+      return undefined;
+    }
+    case 'session.tool.called': {
+      const id = textOf(data['id']);
+      if (id === undefined) return undefined;
+      return {
+        type: 'tool',
+        name: toolNames.get(id) ?? id,
+        input: serializeToolInput(data['input']),
+      };
+    }
+    case 'session.tool.success': {
+      const id = textOf(data['id']);
+      if (id === undefined) return undefined;
+      const detail = summarizeToolContent(data['content']);
+      return {
+        type: 'tool-result',
+        name: toolNames.get(id) ?? id,
+        ok: true,
+        ...(detail === undefined ? {} : { detail }),
+      };
+    }
+    case 'session.tool.failed': {
+      const id = textOf(data['id']);
+      if (id === undefined) return undefined;
+      const message = textOf(asRecord(data['error'])?.['message']);
+      return {
+        type: 'tool-result',
+        name: toolNames.get(id) ?? id,
+        ok: false,
+        ...(message === undefined ? {} : { detail: truncate(message, TOOL_DETAIL_LIMIT) }),
+      };
+    }
+    case 'session.step.started':
+      return { type: 'status', text: 'Step started' };
+    case 'session.step.ended': {
+      const finish = textOf(data['finish']);
+      return {
+        type: 'status',
+        text: finish === undefined ? 'Step ended' : `Step ended (${finish})`,
+      };
+    }
+    case 'session.retry.scheduled': {
+      const attempt = numberAt(data['attempt']);
+      const message = textOf(asRecord(data['error'])?.['message']);
+      const attemptText = attempt === undefined ? '' : ` (attempt ${attempt})`;
+      const suffix = message === undefined ? '' : `: ${truncate(message, TOOL_DETAIL_LIMIT)}`;
+      return { type: 'status', text: `Retry scheduled${attemptText}${suffix}` };
+    }
+    case 'session.usage.updated': {
+      const tokens = asRecord(data['tokens']);
+      const usage = tokens === undefined ? undefined : usageFromTokens(tokens);
+      return usage === undefined ? undefined : { type: 'usage', usage };
+    }
+    default:
+      return undefined;
+  }
+}
+
+function sessionIDOf(event: SdkEvent): string | undefined {
+  return textOf(event.data?.['sessionID']);
+}
+
+/**
+ * Drain the host's event stream for one session, reporting entries in order and
+ * stopping at that session's idle event. Subscription failures and aborts are
+ * best-effort: the structured turn result remains authoritative.
+ */
+async function drainSessionEvents(
+  events: AsyncIterable<SdkEvent>,
+  sessionID: string,
+  onOutput: (output: TurnOutput) => void,
+): Promise<void> {
+  const toolNames = new Map<string, string>();
+  try {
+    for await (const event of events) {
+      if (sessionIDOf(event) !== sessionID) continue;
+      if (event.type === 'session.idle') return;
+      const output = mapSessionEvent(event, toolNames);
+      if (output !== undefined) onOutput(output);
+    }
+  } catch {
+    // An aborted subscription is expected when a turn fails or is stopped.
+  }
+}
+
 /**
  * Build a host factory backed by the embedded `@opencode/sdk`.
  *
@@ -250,17 +449,44 @@ export function createEmbeddedHostFactory(
           ...(model === undefined ? {} : { model }),
           ...(agent === undefined ? {} : { agent }),
         }),
-      async runPrompt({ sessionID, text, signal, onUsage }) {
+      async runPrompt({ sessionID, text, signal, onUsage, onOutput }) {
         const request = signal === undefined ? undefined : { signal };
-        await host.sessions.prompt({ sessionID, text }, request);
-        await host.sessions.wait({ sessionID }, request);
-        const messages = await host.sessions.context({ sessionID }, request);
-        const usage = extractUsage(messages);
-        // Report what the turn consumed before asserting success, so a turn
-        // that then fails still contributes its model and tokens.
-        if (usage !== undefined) onUsage?.(usage);
-        assertTurnSucceeded(messages);
-        return { text: finalAssistantText(messages), ...(usage === undefined ? {} : { usage }) };
+        const stop = onOutput === undefined ? undefined : new AbortController();
+        const subscriptionSignal =
+          signal === undefined || stop === undefined
+            ? stop?.signal
+            : AbortSignal.any([stop.signal, signal]);
+        const subscription =
+          onOutput === undefined || subscriptionSignal === undefined
+            ? undefined
+            : host.events.subscribe({
+                types: [...TRANSCRIPT_EVENT_TYPES],
+                signal: subscriptionSignal,
+              });
+        const pump =
+          subscription === undefined || onOutput === undefined
+            ? undefined
+            : drainSessionEvents(subscription, sessionID, onOutput);
+        let succeeded = false;
+        try {
+          await host.sessions.prompt({ sessionID, text }, request);
+          await host.sessions.wait({ sessionID }, request);
+          const messages = await host.sessions.context({ sessionID }, request);
+          const usage = extractUsage(messages);
+          // Report what the turn consumed before asserting success, so a turn
+          // that then fails still contributes its model and tokens.
+          if (usage !== undefined) onUsage?.(usage);
+          assertTurnSucceeded(messages);
+          succeeded = true;
+          return { text: finalAssistantText(messages), ...(usage === undefined ? {} : { usage }) };
+        } finally {
+          if (pump !== undefined) {
+            // Drain to idle on success so trailing text is not lost; abort the
+            // subscription when the turn failed or was stopped.
+            if (!succeeded) stop?.abort();
+            await pump;
+          }
+        }
       },
       close: () => host.close(),
     };

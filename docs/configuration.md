@@ -146,10 +146,21 @@ fallback.
 The orchestrator can serve a read-only web overview of the issues and pull
 requests it is currently driving. It is **off by default**, so the shipped
 service stays an outbound-only poller that opens no inbound port. When enabled,
-`GET /` renders an HTML page and `GET /status.json` returns the same snapshot as
-JSON; every other method is refused. The view only reads through the existing
-provider, so it never writes labels, comments, or pull requests, and it never
-includes credential values.
+`GET /` renders an HTML page, `GET /status.json` returns the same snapshot as
+JSON, and `GET /turn.json` returns the current turn's live transcript; every
+other method is refused. The overview only reads through the existing provider,
+so it never writes labels, comments, or pull requests, and it never includes
+credential values. The transcript route reads the in-memory store and reads no
+provider.
+
+The transcript covers the active turn and keeps the last finished turn visible
+until the next starts. It carries assistant text, tool calls and results, step
+and status changes, and usage, excludes the model's reasoning, and is ephemeral:
+it is not persisted across restarts, it is capped in size, the oldest entries are
+dropped at the cap, and a truncation marker reports that earlier output was
+omitted. Resolved credentials are redacted before serving. Because it can reveal
+file contents, commands, and code the agent read, enabling the status UI exposes
+more than repository titles.
 
 | Field     | Required | Default     | Description                               |
 | --------- | -------- | ----------- | ----------------------------------------- |
@@ -158,10 +169,11 @@ includes credential values.
 | `port`    | no       | `8787`      | TCP port the listener binds to (1-65535). |
 
 The listener binds to loopback by default because the view exposes private
-repository titles. Set `host` to an explicit address (for example `0.0.0.0`) to
-expose it on another interface. **No authentication is provided**: the
-orchestrator is expected to run in a private subnet, so remote access belongs
-behind a reverse proxy that terminates TLS and controls who can reach the port.
+repository titles and, once enabled, the live agent transcript. Set `host` to an
+explicit address (for example `0.0.0.0`) to expose it on another interface. **No
+authentication is provided**: the orchestrator is expected to run in a private
+subnet, so remote access belongs behind a reverse proxy that terminates TLS and
+controls who can reach the port.
 
 ```yaml
 status:

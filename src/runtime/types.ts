@@ -1,5 +1,6 @@
 import type { EnvironmentSpec, Limits } from '../config/types.js';
 import type { TurnContext, TurnResult, TurnUsage } from '../domain/types.js';
+import type { TurnOutput } from './transcript.js';
 
 export interface TurnRequest {
   context: TurnContext;
@@ -20,6 +21,8 @@ export interface TurnRequest {
   signal?: AbortSignal;
   /** Called by the runtime as it consumes budget. */
   onUsage?: (usage: Partial<TurnUsage>) => void;
+  /** Called by the runtime as the agent produces visible output. */
+  onOutput?: (output: TurnOutput) => void;
 }
 
 /**

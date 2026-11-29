@@ -124,6 +124,7 @@ export class OpenCodeRuntime implements AgentRuntime {
       ...(hardware === undefined ? {} : { hardware }),
       signal: request.signal,
       onUsage: request.onUsage,
+      onOutput: request.onOutput,
     });
     return { skill: request.context.skill, ...result };
   }
